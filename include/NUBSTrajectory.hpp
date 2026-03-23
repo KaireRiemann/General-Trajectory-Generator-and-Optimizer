@@ -14,7 +14,7 @@ class BandedSystem
 {
 private:
     int N, lowerBw, upperBw;
-    std::vector<double> data; // 使用 std::vector 替代裸指针，消除显式 new/delete
+    std::vector<double> data; 
 public:
     inline void create(const int &n, const int &p, const int &q) {
         N = n; lowerBw = p; upperBw = q;
@@ -25,7 +25,6 @@ public:
     inline const double &operator()(const int &i, const int &j) const { return data[(i - j + upperBw) * N + j]; }
     inline double &operator()(const int &i, const int &j) { return data[(i - j + upperBw) * N + j]; }
     
-    // 【新增】：用于伴随传导时间差分的快速稀疏矩阵乘法
     template <typename EIGENMAT>
     inline EIGENMAT multiply(const EIGENMAT &x) const 
     {
@@ -107,17 +106,16 @@ private:
     
     Eigen::VectorXd knots;
     Eigen::Matrix<double, Eigen::Dynamic, Dim> control_points;
-    Eigen::Matrix<double, Eigen::Dynamic, Dim> B_matrix_rhs; // ★ 缓存方程右侧，用于时间梯度伴随修正
+    Eigen::Matrix<double, Eigen::Dynamic, Dim> B_matrix_rhs; 
 
-    // 高斯积分参数 (最高支持 s=4 Snap，所需 4 点积分)
-    const std::vector<std::vector<double>> gauss_nodes = {
+    inline static const std::vector<std::vector<double>> gauss_nodes = {
         {}, {0.0}, 
         {-0.5773502691896, 0.5773502691896}, 
         {-0.7745966692415, 0.0, 0.7745966692415}, 
         {-0.8611363115941, -0.3399810435849, 0.3399810435849, 0.8611363115941},
         {-0.9061798459387, -0.5384693101057, 0.0, 0.5384693101057, 0.9061798459387}
     };
-    const std::vector<std::vector<double>> gauss_weights = {
+    inline static const std::vector<std::vector<double>> gauss_weights = {
         {}, {2.0}, 
         {1.0, 1.0}, 
         {0.5555555555556, 0.8888888888889, 0.5555555555556}, 
@@ -125,7 +123,6 @@ private:
         {0.2369268850562, 0.4786286704994, 0.5688888888889, 0.4786286704994, 0.2369268850562}
     };
 
-    // 内部快速构建 A 矩阵，用于伴随法的时间差分
     inline void buildSystemMatrixA(int M, const Eigen::VectorXd& u_vec, BandedSystem& A_out) const {
         A_out.create(N_c, p, p);
         int row = 0;
@@ -225,7 +222,8 @@ public:
             }
         }
         double fac = p;
-        for (int k = 1; k <= n; k++) {
+        for (int k = 1; k <= n; k++) 
+        {
             for (int j = 0; j <= p; j++) ders(k, j) *= fac;
             fac *= (p - k);
         }
@@ -270,7 +268,7 @@ public:
             b.row(row++) = tailState.col(d).transpose();
         }
         
-        B_matrix_rhs = b; // ★ 缓存方程右侧 B，传导时间梯度时极为有用
+        B_matrix_rhs = b; 
 
         A.factorizeLU();
         A.solve(b);
@@ -294,9 +292,7 @@ public:
         return res;
     }
 
-    // =========================================================================
-    // ★ 模块 1：纯净的能量计算 (极速局部支撑高斯积分)
-    // =========================================================================
+
     inline double getEnergy() const 
     {
         double cost = 0.0;
@@ -314,7 +310,7 @@ public:
                 double t = mid + (len / 2.0) * gauss_nodes[N_pts][k];
                 double w = gauss_weights[N_pts][k] * (len / 2.0);
 
-                dersBasisFuns(s, i, t, knots, ders); // 注意：积分的是 s 阶导数
+                dersBasisFuns(s, i, t, knots, ders); 
                 
                 Eigen::Matrix<double, Dim, 1> val = Eigen::Matrix<double, Dim, 1>::Zero();
                 for (int j = 0; j <= p; j++) {
@@ -326,9 +322,6 @@ public:
         return cost;
     }
 
-    // =========================================================================
-    // ★ 模块 2：能量关于控制点的直接偏导数 \partial J / \partial C
-    // =========================================================================
     inline void getEnergyPartialGradByCoeffs(double &cost, Eigen::MatrixXd &gdC) const 
     {
         cost = 0.0;
@@ -355,46 +348,39 @@ public:
                 }
                 cost += w * val.squaredNorm();
 
-                for (int j = 0; j <= p; j++) {
-                    // gdC 的某一行是 1 x Dim 的行向量，所以 val 需要转置
+                for (int j = 0; j <= p; j++) 
+                {
                     gdC.row(i - p + j) += 2.0 * w * ders(s, j) * val.transpose();
                 }
             }
         }
     }
 
-    // =========================================================================
-    // ★ 模块 3：能量关于时间的直接偏导数 (升级为中心差分 Central Difference)
-    // =========================================================================
+
     inline void getEnergyPartialGradByTimes(const Eigen::VectorXd& T, Eigen::VectorXd &gdT_direct) 
     {
-        double eps = 1e-5; // 中心差分步长
+        double eps = 1e-5; 
         gdT_direct.resize(T.size());
         
-        Eigen::VectorXd orig_knots = knots; // 备份原节点
+        Eigen::VectorXd orig_knots = knots; 
 
-        for (int i = 0; i < T.size(); i++) {
+        for (int i = 0; i < T.size(); i++) 
+        {
             Eigen::VectorXd T_p = T, T_m = T;
             T_p(i) += eps;
             T_m(i) -= eps;
             
-            // 计算 +eps 的能量 (控制点 C 保持不变)
             knots = generateKnots(T_p, N_c);
             double cost_p = getEnergy();
             
-            // 计算 -eps 的能量 (控制点 C 保持不变)
             knots = generateKnots(T_m, N_c);
             double cost_m = getEnergy();
 
-            // 中心差分公式
             gdT_direct(i) = (cost_p - cost_m) / (2.0 * eps);
         }
-        knots = orig_knots; // 还原节点
+        knots = orig_knots; 
     }
 
-    // =========================================================================
-    // ★ 模块 4：终极伴随梯度传导 (升级时间修正项 dAdT 为中心差分)
-    // =========================================================================
     inline void propagateGrad(const Eigen::MatrixXd &gdC,
                               const Eigen::VectorXd &gdT_direct,
                               const Eigen::VectorXd &T,
@@ -405,39 +391,33 @@ public:
         gradByPoints.resize(M - 1, Dim);
         gradByTimes.resize(M);
 
-        // 1. 求解伴随变量 (Adjoint Variables): A^T * \lambda = \partial J / \partial C
         Eigen::MatrixXd adjGrad = gdC;
         A.solveAdj(adjGrad); 
 
-        // 2. 空间梯度：提取内部航点的伴随结果
         for (int i = 0; i < M - 1; i++) {
             gradByPoints.row(i) = adjGrad.row(s + i);
         }
 
-        // 3. 时间梯度修正：dJ/dT = \partial J/\partial T - \lambda^T * (\partial A/\partial T * C)
-        double eps = 1e-5; // 中心差分步长
+        double eps = 1e-5;
         
-        for (int i = 0; i < M; i++) {
+        for (int i = 0; i < M; i++) 
+        {
             Eigen::VectorXd T_p = T, T_m = T;
             T_p(i) += eps;
             T_m(i) -= eps;
 
-            // 构建 +eps 的系统矩阵并乘以控制点 C
             Eigen::VectorXd u_plus = generateKnots(T_p, N_c);
             BandedSystem A_plus;
             buildSystemMatrixA(M, u_plus, A_plus);
             Eigen::MatrixXd Ap_C = A_plus.multiply(control_points);
 
-            // 构建 -eps 的系统矩阵并乘以控制点 C
             Eigen::VectorXd u_minus = generateKnots(T_m, N_c);
             BandedSystem A_minus;
             buildSystemMatrixA(M, u_minus, A_minus);
             Eigen::MatrixXd Am_C = A_minus.multiply(control_points);
 
-            // ★ 中心差分极其精确地近似 (\partial A / \partial T_i) * C
             Eigen::MatrixXd dAdT_C = (Ap_C - Am_C) / (2.0 * eps);
 
-            // 伴随修正项
             double adj_correction = -(adjGrad.cwiseProduct(dAdT_C)).sum();
             gradByTimes(i) = gdT_direct(i) + adj_correction;
         }

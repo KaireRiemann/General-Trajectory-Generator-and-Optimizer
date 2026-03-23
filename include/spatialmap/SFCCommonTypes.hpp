@@ -6,10 +6,15 @@
 
 namespace gcopter
 {
-using PolyhedronV = Eigen::Matrix3Xd;
-using PolyhedronH = Eigen::MatrixX4d;
-using PolyhedraV = std::vector<PolyhedronV>;
-using PolyhedraH = std::vector<PolyhedronH>;
+    template<int Dim>
+    struct SFCCommonTypes
+    {
+        using PolyhedronV = Eigen::Matrix<double,Dim,-1>;
+        using PolyhedronH = Eigen::Matrix<double,Dim + 1, -1>;
+        using PolyhedraV = std::vector<PolyhedronV>;
+        using PolyhedraH = std::vector<PolyhedronH>;
+    };
+    
 }
 
 #endif

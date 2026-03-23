@@ -6,7 +6,7 @@ out/
 Debug/
 Release/
 x64/
-x86/
+x86
 
 # IDE生成的文件
 .vscode/

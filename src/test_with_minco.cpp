@@ -134,7 +134,10 @@ int main() {
 
     Matrix3Xd minco_gradP_inner; // MINCO 的空间梯度是 3 x (M-1)
     VectorXd minco_gradT;        // MINCO 的时间梯度是 M x 1
+    auto t9 = std::chrono::high_resolution_clock::now();
     minco_gen.propogateGrad(minco_gdC, minco_gdT_direct, minco_gradP_inner, minco_gradT);
+    auto t10 = std::chrono::high_resolution_clock::now();
+    cout<<"minco propagate gradient time : "<< std::chrono::duration_cast<std::chrono::microseconds>(t10-t9).count() << " us"<<endl;
 
     double dummy_cost;
     MatrixXd nubs_gdC;
@@ -147,7 +150,11 @@ int main() {
     // 步骤3：伴随传导
     MatrixXd nubs_gradP_inner; // NUBS 的空间梯度是 (M-1) x 3
     VectorXd nubs_gradT;       // NUBS 的时间梯度是 M x 1
+    auto t11 = std::chrono::high_resolution_clock::now();
     nubs_traj.propagateGrad(nubs_gdC, nubs_gdT_direct, ts, nubs_gradP_inner, nubs_gradT);
+    auto t12 = std::chrono::high_resolution_clock::now();
+    cout<<"nubs propagate gradient time : "<< std::chrono::duration_cast<std::chrono::microseconds>(t12-t11).count() << " us"<<endl;
+
 
     // ========================================================================
     // 4. 对比与验证

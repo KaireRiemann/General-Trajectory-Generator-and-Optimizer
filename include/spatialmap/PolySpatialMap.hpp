@@ -53,6 +53,7 @@ struct PolytopeSpatialMap
         const Eigen::VectorXd r = unit_xi.head(k - 1);
         return poly.rightCols(k - 1) * r.cwiseProduct(r) + poly.col(0);
     }
+    
     Eigen::VectorXd toUnconstrained(const VectorType &p, int index) const
     {
         if (!v_polys || !v_poly_idx || index <= 0 || index >= num_segments)
