@@ -1,26 +1,76 @@
 #ifndef NUBS_OPTIMIZER_HPP
 #define NUBS_OPTIMIZER_HPP
 
-#include "NUBSTrajectory.hpp"
+#include "NUBSTrajectory.hpp" 
+#include "gcopter/lbfgs.hpp"  
+#include "spatialmap/PolySpatialMap.hpp" 
+
 #include <Eigen/Dense>
 #include <vector>
 #include <cmath>
-#include <iostream>
-#include <iomanip>
 #include <memory>
 #include <type_traits>
-#include <utility>
-#include <sstream>
-
-#if defined(_OPENMP)
-#include <omp.h>
-#endif
+#include <iostream>
 
 namespace nubs
 {
     // =========================================================================
-    // 映射协议 (Mapping Protocols)
+    //  INTERFACE DOCUMENTATION / TypeTraits 
     // =========================================================================
+    namespace TypeTraits
+    {
+        template <typename...>
+        using void_t = void;
+
+        // --- TimeMap Traits ---
+        template <typename T, typename = void>
+        struct HasTimeMapInterface : std::false_type {};
+
+        template <typename T>
+        struct HasTimeMapInterface<T, void_t<
+            decltype(static_cast<double>(std::declval<T>().toTime(std::declval<double>()))),
+            decltype(static_cast<double>(std::declval<T>().toTau(std::declval<double>()))),
+            decltype(static_cast<double>(std::declval<T>().backward(std::declval<double>(), std::declval<double>(), std::declval<double>())))
+        >> : std::true_type {};
+
+        // --- SpatialMap Traits ---
+        template <typename T, int DIM, typename = void>
+        struct HasSpatialMapInterface : std::false_type {};
+
+        template <typename T, int DIM>
+        struct HasSpatialMapInterface<T, DIM, void_t<
+            decltype(static_cast<int>(std::declval<T>().getUnconstrainedDim(std::declval<int>()))),
+            decltype(std::declval<T>().toPhysical(std::declval<Eigen::VectorXd>(), std::declval<int>())),
+            decltype(std::declval<T>().toUnconstrained(std::declval<Eigen::Matrix<double, DIM, 1>>(), std::declval<int>())),
+            decltype(std::declval<T>().backwardGrad(std::declval<Eigen::VectorXd>(),
+                                                    std::declval<Eigen::Matrix<double, DIM, 1>>(),
+                                                    std::declval<int>())),
+            decltype(std::declval<T>().addNormPenalty(std::declval<Eigen::VectorXd>(), std::declval<double&>(), std::declval<Eigen::VectorXd&>()))
+        >> : std::true_type {};
+
+        // --- TimeCost Func Traits ---
+        template <typename T, typename = void>
+        struct HasTimeCostInterface : std::false_type {};
+
+        template <typename T>
+        struct HasTimeCostInterface<T, void_t<
+            decltype(static_cast<double>(std::declval<T>()(
+                std::declval<const std::vector<double>&>(),
+                std::declval<Eigen::VectorXd &>()
+            )))
+        >> : std::true_type {};
+    }
+
+    // =========================================================================
+    //  Time Mapping Components
+    // =========================================================================
+    struct IdentityTimeMap
+    {
+        double toTime(double tau) const { return tau; }
+        double toTau(double T) const { return T; }
+        double backward(double tau, double T, double gradT) const { return gradT; }
+    };
+
     struct QuadInvTimeMap
     {
         double toTime(double tau) const {
@@ -36,307 +86,443 @@ namespace nubs
         }
     };
 
+    // =========================================================================
+    //  NUBS Control Point Evaluator (处理所有代数惩罚与解析、差分回传)
+    // =========================================================================
     template <int DIM>
-    struct IdentitySpatialMap
+    class NUBSControlPointEvaluator
     {
-        using VectorType = Eigen::Matrix<double, DIM, 1>;
-        int getUnconstrainedDim(int index) const { return DIM; }
-        VectorType toPhysical(const Eigen::VectorXd& xi, int index) const { return xi; }
-        VectorType toUnconstrained(const VectorType& p, int index) const { return p; }
-        VectorType backwardGrad(const Eigen::VectorXd& xi, const VectorType& grad_p, int index) const { return grad_p; }
-    };
+    public:
+        /**
+         * @brief 计算给定控制点 C 和节点 u 下的代价，并求取关于控制点 C 的解析梯度
+         * @param C              当前轨迹的控制点 (N_c x DIM)
+         * @param u              节点向量 (knots)
+         * @param p              B样条阶数 (degree)
+         * @param user_cost_func 用户传入的代价评估函数 (负责读 V,A,J 写 cost, gdV, gdA, gdJ)
+         * @param gdC            [输出] 链式传导到控制点 C 的梯度
+         * @return double        用户评价代价 Cost
+         */
+        template <typename UserCostFunc>
+        static double evaluateCostAndGradC(const Eigen::MatrixXd& C, 
+                                           const Eigen::VectorXd& u, 
+                                           int p, 
+                                           UserCostFunc&& user_cost_func,
+                                           Eigen::MatrixXd& gdC)
+        {
+            double cost = 0.0;
+            const int n = C.rows();
+            gdC.setZero(n, DIM);
 
-    struct VoidWaypointsCost
-    {
-        double operator()(const Eigen::MatrixXd &/*waypoints*/, Eigen::MatrixXd &/*grad_q*/) const { return 0.0; }
-    };
+            if (n < 2) return cost;
 
-    struct VoidTimeCost
-    {
-        double operator()(const Eigen::VectorXd &/*Ts*/, Eigen::VectorXd &grad) const { 
-            grad.setZero(); return 0.0; 
+            // 1. 内存分配与前向计算 V, A, J 的控制点
+            Eigen::MatrixXd V(std::max(0, n - 1), DIM); Eigen::MatrixXd gdV = Eigen::MatrixXd::Zero(std::max(0, n - 1), DIM);
+            Eigen::MatrixXd A(std::max(0, n - 2), DIM); Eigen::MatrixXd gdA = Eigen::MatrixXd::Zero(std::max(0, n - 2), DIM);
+            Eigen::MatrixXd J(std::max(0, n - 3), DIM); Eigen::MatrixXd gdJ = Eigen::MatrixXd::Zero(std::max(0, n - 3), DIM);
+
+            std::vector<double> dt_v(std::max(0, n - 1)), dt_a(std::max(0, n - 2)), dt_j(std::max(0, n - 3));
+
+            // Velocity (C -> V)
+            for (int i = 0; i < n - 1; ++i) {
+                dt_v[i] = u(i + p + 1) - u(i + 1);
+                if (dt_v[i] > 1e-9) {
+                    V.row(i) = (p / dt_v[i]) * (C.row(i + 1) - C.row(i));
+                } else {
+                    V.row(i).setZero();
+                }
+            }
+            // Acceleration (V -> A)
+            for (int i = 0; i < n - 2; ++i) {
+                dt_a[i] = u(i + p + 1) - u(i + 2);
+                if (dt_a[i] > 1e-9) {
+                    A.row(i) = ((p - 1) / dt_a[i]) * (V.row(i + 1) - V.row(i));
+                } else {
+                    A.row(i).setZero();
+                }
+            }
+            // Jerk (A -> J)
+            for (int i = 0; i < n - 3; ++i) {
+                dt_j[i] = u(i + p + 1) - u(i + 3);
+                if (dt_j[i] > 1e-9) {
+                    J.row(i) = ((p - 2) / dt_j[i]) * (A.row(i + 1) - A.row(i));
+                } else {
+                    J.row(i).setZero();
+                }
+            }
+
+            // =========================================================================
+            // 2. 核心解耦点：调用用户自定义代价函数
+            // 注意：如果用户只惩罚 V，那么 gdA, gdJ 会原封不动地保持为全零！
+            // =========================================================================
+            user_cost_func(V, A, J, cost, gdV, gdA, gdJ);
+
+            // =========================================================================
+            // 3. 链式法则解析回传 (Jerk -> Acc -> Vel -> Pos)
+            // 即便用户没有惩罚高阶导数，加上一圈 0 对性能毫无影响，却保留了最通用的数学架构。
+            // =========================================================================
+            // gdJ -> gdA
+            for (int i = 0; i < n - 3; ++i) {
+                if (dt_j[i] > 1e-9) {
+                    double factor = (p - 2) / dt_j[i];
+                    gdA.row(i + 1) += factor * gdJ.row(i);
+                    gdA.row(i)     -= factor * gdJ.row(i);
+                }
+            }
+            // gdA -> gdV
+            for (int i = 0; i < n - 2; ++i) {
+                if (dt_a[i] > 1e-9) {
+                    double factor = (p - 1) / dt_a[i];
+                    gdV.row(i + 1) += factor * gdA.row(i);
+                    gdV.row(i)     -= factor * gdA.row(i);
+                }
+            }
+            // gdV -> gdC
+            for (int i = 0; i < n - 1; ++i) {
+                if (dt_v[i] > 1e-9) {
+                    double factor = p / dt_v[i];
+                    gdC.row(i + 1) += factor * gdV.row(i);
+                    gdC.row(i)     -= factor * gdV.row(i);
+                }
+            }
+
+            return cost;
+        }
+
+        /**
+         * @brief 将对时间 T 的差分评估封装在一起
+         */
+        template <typename UserCostFunc>
+        static void evaluateTotal(const Eigen::MatrixXd& C, 
+                                  const Eigen::VectorXd& knots, 
+                                  const Eigen::VectorXd& T,
+                                  int p, 
+                                  int nc, 
+                                  const NUBSTrajectory<DIM>& traj_template,
+                                  UserCostFunc&& user_cost_func,
+                                  double& cost, 
+                                  Eigen::MatrixXd& gdC, 
+                                  Eigen::VectorXd& gdT)
+        {
+            // 1. 解析计算当前 C 下的代价和 gdC
+            cost = evaluateCostAndGradC(C, knots, p, std::forward<UserCostFunc>(user_cost_func), gdC);
+
+            // 2. 对时间 T 采用中心差分计算梯度的影响 (改变 T 会改变 knots 分母)
+            double eps = 1e-5;
+            gdT.resize(T.size());
+            Eigen::MatrixXd dummy_gdC; 
+
+            for (int i = 0; i < T.size(); ++i)
+            {
+                Eigen::VectorXd T_p = T, T_m = T;
+                T_p(i) += eps;
+                T_m(i) -= eps;
+
+                Eigen::VectorXd u_plus = traj_template.generateKnots(T_p, nc);
+                double cost_p = evaluateCostAndGradC(C, u_plus, p, user_cost_func, dummy_gdC);
+
+                Eigen::VectorXd u_minus = traj_template.generateKnots(T_m, nc);
+                double cost_m = evaluateCostAndGradC(C, u_minus, p, user_cost_func, dummy_gdC);
+
+                gdT(i) = (cost_p - cost_m) / (2.0 * eps);
+            }
         }
     };
 
-    //General Optimizer
-    template <int Dim, int MaxP = 7, 
-              typename SplineType = NUBSTrajectory<Dim, MaxP>,
-              typename TimeMap = QuadInvTimeMap, 
-              typename SpatialMap = IdentitySpatialMap<Dim>>
+    // =========================================================================
+    //  通用 NUBS 求解器引擎 NUBSOptimizer
+    // =========================================================================
+    template <int DIM, int MAX_P = 7,
+              typename TimeMap = nubs::QuadInvTimeMap,           
+              typename SpatialMap = nubs::PolytopeSpatialMap<DIM>> 
     class NUBSOptimizer
     {
+        static_assert(TypeTraits::HasTimeMapInterface<TimeMap>::value, "TimeMap does not satisfy requirements.");
+        static_assert(TypeTraits::HasSpatialMapInterface<SpatialMap, DIM>::value, "SpatialMap does not satisfy requirements.");
+
     public:
-        using MatrixType = Eigen::MatrixXd; 
-        using VectorType = Eigen::Matrix<double, Dim, 1>;
+        using TrajType = NUBSTrajectory<DIM, MAX_P>;
+        using MatrixType = Eigen::Matrix<double, Eigen::Dynamic, DIM>;
 
         struct Workspace
         {
             EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+            Eigen::VectorXd cache_T;
+            MatrixType cache_P_inner;
+            Eigen::MatrixXd headState;
+            Eigen::MatrixXd tailState;
             
-            SplineType spline; 
-            Eigen::VectorXd T;
-            MatrixType P_inner;
-            MatrixType P_full;
+            Eigen::MatrixXd P_full; 
             
-            Eigen::VectorXd gdT_direct;
-            MatrixType gdC;
+            Eigen::MatrixXd gdC_energy;
+            Eigen::VectorXd gdT_energy;
             
-            Eigen::VectorXd grad_T;
-            MatrixType grad_P_inner;
+            Eigen::MatrixXd gdC_user;
+            Eigen::VectorXd gdT_user;
+            Eigen::VectorXd gdT_time;
 
-            Eigen::VectorXd user_gdT_buffer;
-            MatrixType discrete_grad_q_buffer;
-
-            void resize(int M, int N_c, int s_order)
-            {
-                if (spline.getS() != s_order) {
-                    spline = SplineType(s_order);
-                }
-                if (T.size() != M) {
-                    T.resize(M);
-                    P_inner.resize(M - 1, Dim);
-                    P_full.resize(N_c, Dim);
-                    
-                    gdT_direct.resize(M);
-                    gdC.resize(N_c, Dim);
-                    
-                    grad_T.resize(M);
-                    grad_P_inner.resize(M - 1, Dim);
-
-                    user_gdT_buffer.resize(M);
-                    discrete_grad_q_buffer.resize(M - 1, Dim);
-                }
-            }
+            Eigen::MatrixXd gradByPoints;
+            Eigen::VectorXd gradByTimes;
         };
 
     private:
-        struct SpatialVariableLayout {
-            int point_index = 0; 
-            int offset = 0;      
-            int dof = 0;         
-        };
-
-        int s_order_;
-        double rho_energy_ = 1.0;
-        
+        TrajType traj_;
         int num_segments_ = 0;
-        Eigen::MatrixXd headState_;
-        Eigen::MatrixXd tailState_;
-
+        int s_ = 0; // 系统偏好的连续阶数，如 s=3 则代表最小化 Jerk
+        
         std::vector<double> ref_times_;
-        MatrixType ref_p_inner_;
-
+        MatrixType ref_waypoints_;
+        
         TimeMap time_map_;
         SpatialMap spatial_map_;
-        mutable std::unique_ptr<Workspace> internal_ws_;
-
-        mutable std::vector<SpatialVariableLayout> spatial_layout_;
-        mutable int total_dimension_ = 0;
-
-        Workspace* getOrCreateInternalWorkspace() const {
-            if (!internal_ws_) internal_ws_ = std::make_unique<Workspace>();
-            return internal_ws_.get();
-        }
-
-        void buildLayoutCache() const {
-            spatial_layout_.clear();
-            int offset = num_segments_; 
-            for (int i = 0; i < num_segments_ - 1; ++i) {
-                int dof = spatial_map_.getUnconstrainedDim(i + 1); 
-                spatial_layout_.push_back({i, offset, dof});
-                offset += dof;
-            }
-            total_dimension_ = offset;
-        }
+        
+        mutable std::unique_ptr<Workspace> ws_;
+        double rho_energy_ = 1.0; 
 
     public:
-        NUBSOptimizer(int s_order = 3) : s_order_(s_order) {}
+        EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 
-        void setEnergyWeights(double w) { rho_energy_ = w; }
-        void setTimeMap(const TimeMap& map) { time_map_ = map; }
-        void setSpatialMap(const SpatialMap& map) { spatial_map_ = map; }
-
-        bool setInitState(const std::vector<double> &times,
-                          const MatrixType &p_inner,
-                          const Eigen::MatrixXd &headState,
-                          const Eigen::MatrixXd &tailState)
+        NUBSOptimizer(int sys_order = 3) : traj_(sys_order), s_(sys_order) 
         {
-            if (times.size() != static_cast<size_t>(p_inner.rows() + 1)) return false;
-            
-            num_segments_ = times.size();
-            ref_times_ = times;
-            ref_p_inner_ = p_inner;
-            headState_ = headState;
-            tailState_ = tailState;
+            ws_ = std::make_unique<Workspace>();
+        }
 
-            buildLayoutCache();
+        void setEnergyWeights(double rho) { rho_energy_ = rho; }
+        void setTimeMap(const TimeMap& tm) { time_map_ = tm; }
+        void setSpatialMap(const SpatialMap& sm) { spatial_map_ = sm; }
+
+        /**
+         * @brief 初始化参考状态 (航路点, 时间段, 以及首尾状态如 P,V,A)
+         */
+        bool setInitState(const std::vector<double> &time_segments,
+                          const MatrixType &waypoints,
+                          const Eigen::MatrixXd &boundary_head, 
+                          const Eigen::MatrixXd &boundary_tail) 
+        {
+            num_segments_ = time_segments.size();
+            ref_times_ = time_segments;
+            ref_waypoints_ = waypoints;
+
+            ws_->cache_T.resize(num_segments_);
+            if (num_segments_ > 1) {
+                ws_->cache_P_inner.resize(num_segments_ - 1, DIM);
+            }
+            ws_->headState = boundary_head;
+            ws_->tailState = boundary_tail;
+
+            int nc = traj_.getCtrlPtNum(num_segments_);
+            ws_->gdC_energy.resize(nc, DIM);
+            ws_->gdT_energy.resize(num_segments_);
+            ws_->gdC_user.resize(nc, DIM);
+            ws_->gdT_user.resize(num_segments_);
+            ws_->gdT_time.resize(num_segments_);
+
             return true;
         }
 
-        int getDimension() const { return total_dimension_; }
-
-        const SplineType *getOptimalSpline() const
-        {
-            if (internal_ws_)
-                return &(internal_ws_->spline);
-            return nullptr;
-        }
-
+        /**
+         * @brief 提取当前状态并将其映射到无约束参数空间 (L-BFGS 初值)
+         */
         Eigen::VectorXd generateInitialGuess() const
         {
-            Eigen::VectorXd x(total_dimension_);
+            int dim_T = num_segments_;
+            int dim_P = 0;
+            for (int i = 1; i < num_segments_; ++i) {
+                dim_P += spatial_map_.getUnconstrainedDim(i);
+            }
+
+            Eigen::VectorXd x(dim_T + dim_P);
+
             for (int i = 0; i < num_segments_; ++i) {
                 x(i) = time_map_.toTau(ref_times_[i]);
             }
-            for (const auto &var : spatial_layout_) 
-            {
-                x.segment(var.offset, var.dof) =  spatial_map_.toUnconstrained(ref_p_inner_.row(var.point_index).transpose(), var.point_index + 1);
+
+            int offset = dim_T;
+            for (int i = 1; i < num_segments_; ++i) {
+                int dof = spatial_map_.getUnconstrainedDim(i);
+                x.segment(offset, dof) = spatial_map_.toUnconstrained(ref_waypoints_.row(i).transpose(), i);
+                offset += dof;
             }
+
             return x;
         }
 
-        template <typename TimeCostFunc, typename WaypointsCostFunc, typename ControlPointCostFunc>
-        double evaluate(const Eigen::VectorXd &x, 
-                        Eigen::VectorXd &grad_out,
+        /**
+         * @brief Evaluate 函数，链接一切：约束消除 -> 轨道生成 -> 代价评估 -> 梯度反传
+         */
+        template <typename TimeCostFunc, typename ControlPointCostFunc>
+        double evaluate(const Eigen::VectorXd &x, Eigen::VectorXd &grad_out,
                         TimeCostFunc &&time_cost_func,
-                        WaypointsCostFunc &&waypoints_cost_func,
-                        ControlPointCostFunc &&cp_cost_func,
-                        Workspace *ws = nullptr) const
+                        ControlPointCostFunc &&cp_cost_func) 
         {
-            Workspace& ws_ref = (ws != nullptr) ? *ws : *getOrCreateInternalWorkspace();
-            
-            int M = num_segments_;
-            int N_c = M + 2 * s_order_ - 1;
-            
-            ws_ref.resize(M, N_c, s_order_);
-            grad_out.setZero(x.size());
-
-            for (int i = 0; i < M; ++i) {
-                ws_ref.T(i) = time_map_.toTime(x(i));
-            }
-            for (const auto &var : spatial_layout_) {
-                ws_ref.P_inner.row(var.point_index) = 
-                    spatial_map_.toPhysical(x.segment(var.offset, var.dof), var.point_index + 1).transpose();
-            }
-
-            ws_ref.spline.generate(ws_ref.P_inner, headState_, tailState_, ws_ref.T, ws_ref.P_full);
+            static_assert(TypeTraits::HasTimeCostInterface<typename std::decay<TimeCostFunc>::type>::value, 
+                          "TimeCostFunc does not satisfy requirements.");
 
             double total_cost = 0.0;
-            ws_ref.gdC.setZero();
-            ws_ref.gdT_direct.setZero();
+            grad_out.setZero(x.size());
 
+            // 1. 无约束映射 (时间与内部点) 且累加空间映射内置退化惩罚
+            for (int i = 0; i < num_segments_; ++i) {
+                ws_->cache_T(i) = time_map_.toTime(x(i));
+            }
+
+            int offset = num_segments_;
+            for (int i = 1; i < num_segments_; ++i) {
+                int dof = spatial_map_.getUnconstrainedDim(i);
+                Eigen::VectorXd xi = x.segment(offset, dof);
+                ws_->cache_P_inner.row(i - 1) = spatial_map_.toPhysical(xi, i).transpose();
+                
+                // Polytope 映射防退化代数惩罚
+                Eigen::VectorXd grad_xi = Eigen::VectorXd::Zero(dof);
+                spatial_map_.addNormPenalty(xi, total_cost, grad_xi);
+                grad_out.segment(offset, dof) += grad_xi;
+
+                offset += dof;
+            }
+
+            // 2. 轨迹生成 (求解带状矩阵)
+            traj_.generate(ws_->cache_P_inner, ws_->headState, ws_->tailState, ws_->cache_T, ws_->P_full);
+
+            // 3. 基础能量代价与梯度
+            double energy_cost = 0.0;
             if (rho_energy_ > 0) {
-                double cost_e; MatrixType gdC_e; Eigen::VectorXd gdT_e;
-                ws_ref.spline.getEnergyPartialGradByCoeffs(cost_e, gdC_e);
-                ws_ref.spline.getEnergyPartialGradByTimes(ws_ref.T, gdT_e);
-
-                total_cost += rho_energy_ * cost_e;
-                ws_ref.gdC += rho_energy_ * gdC_e;
-                ws_ref.gdT_direct += rho_energy_ * gdT_e;
+                traj_.getEnergyPartialGradByCoeffs(energy_cost, ws_->gdC_energy);
+                traj_.getEnergyPartialGradByTimes(ws_->cache_T, ws_->gdT_energy);
+                total_cost += rho_energy_ * energy_cost;
+            } else {
+                ws_->gdC_energy.setZero();
+                ws_->gdT_energy.setZero();
             }
 
-            MatrixType gdC_cp = MatrixType::Zero(N_c, Dim);
-            double cost_cp = cp_cost_func(ws_ref.P_full, ws_ref.spline.getKnots(), ws_ref.spline.getP(), &gdC_cp);
-            total_cost += cost_cp;
-            ws_ref.gdC += gdC_cp;
+            // 4. 用户时间代价
+            std::vector<double> T_vec(ws_->cache_T.data(), ws_->cache_T.data() + ws_->cache_T.size());
+            total_cost += time_cost_func(T_vec, ws_->gdT_time);
 
-            double eps = 1e-5;
-            for (int i = 0; i < M; ++i) {
-                Eigen::VectorXd Tp = ws_ref.T; Tp(i) += eps;
-                Eigen::VectorXd Tm = ws_ref.T; Tm(i) -= eps;
-                
-                double cp = cp_cost_func(ws_ref.P_full, ws_ref.spline.generateKnots(Tp, N_c), ws_ref.spline.getP(), nullptr);
-                double cm = cp_cost_func(ws_ref.P_full, ws_ref.spline.generateKnots(Tm, N_c), ws_ref.spline.getP(), nullptr);
-                
-                ws_ref.gdT_direct(i) += (cp - cm) / (2.0 * eps);
-            }
-
-            ws_ref.spline.propagateGrad(ws_ref.gdC, ws_ref.gdT_direct, ws_ref.T, 
-                                        ws_ref.grad_P_inner, ws_ref.grad_T);
-
-            ws_ref.user_gdT_buffer.setZero();
-            total_cost += time_cost_func(ws_ref.T, ws_ref.user_gdT_buffer);
-            ws_ref.grad_T += ws_ref.user_gdT_buffer;
-
-            ws_ref.discrete_grad_q_buffer.setZero();
-            total_cost += waypoints_cost_func(ws_ref.P_inner, ws_ref.discrete_grad_q_buffer);
-            ws_ref.grad_P_inner += ws_ref.discrete_grad_q_buffer;
-
-            for (int i = 0; i < M; ++i) {
-                grad_out(i) = time_map_.backward(x(i), ws_ref.T(i), ws_ref.grad_T(i));
-            }
+            // 5. 用户控制点代价 (完全抛弃积分采样，借助 ControlPointEvaluator 代理)
+            double cp_cost = 0.0;
+            ws_->gdC_user.setZero();
+            ws_->gdT_user.setZero();
             
-            for (const auto &var : spatial_layout_) 
-            {
-                const auto xi = x.segment(var.offset, var.dof);
-                VectorType p_grad = ws_ref.grad_P_inner.row(var.point_index).transpose();
+            NUBSControlPointEvaluator<DIM>::evaluateTotal(
+                traj_.getControlPoints(), 
+                traj_.getKnots(), 
+                ws_->cache_T, 
+                traj_.getP(), 
+                traj_.getCtrlPtNum(num_segments_), 
+                traj_, 
+                std::forward<ControlPointCostFunc>(cp_cost_func),
+                cp_cost, 
+                ws_->gdC_user, 
+                ws_->gdT_user
+            );
+            total_cost += cp_cost;
 
-                Eigen::VectorXd g_xi = spatial_map_.backwardGrad(xi, p_grad, var.point_index + 1);
-                
-                spatial_map_.addNormPenalty(xi, total_cost, g_xi);
-                
-                grad_out.segment(var.offset, var.dof) = g_xi;
+            // 6. 聚合全部偏导数
+            Eigen::MatrixXd gdC_total = rho_energy_ * ws_->gdC_energy + ws_->gdC_user;
+            Eigen::VectorXd gdT_direct_total = rho_energy_ * ws_->gdT_energy + ws_->gdT_user + ws_->gdT_time;
+
+            // 7. MINCO/NUBS 等效伴随传导 (通过求解 dAdT 与 Adj(A))
+            traj_.propagateGrad(gdC_total, gdT_direct_total, ws_->cache_T, ws_->gradByPoints, ws_->gradByTimes);
+
+            // 8. 反向传播回无约束参数空间
+            for (int i = 0; i < num_segments_; ++i) {
+                grad_out(i) += time_map_.backward(x(i), ws_->cache_T(i), ws_->gradByTimes(i));
+            }
+
+            offset = num_segments_;
+            for (int i = 1; i < num_segments_; ++i) {
+                int dof = spatial_map_.getUnconstrainedDim(i);
+                Eigen::Matrix<double, DIM, 1> grad_p = ws_->gradByPoints.row(i - 1).transpose();
+                grad_out.segment(offset, dof) += spatial_map_.backwardGrad(x.segment(offset, dof), grad_p, i);
+                offset += dof;
             }
 
             return total_cost;
         }
 
-        template <typename TimeCostFunc, typename ControlPointCostFunc>
-        double evaluate(const Eigen::VectorXd &x, Eigen::VectorXd &grad_out,
-                        TimeCostFunc &&time_cost_func,
-                        ControlPointCostFunc &&cp_cost_func,
-                        Workspace *ws = nullptr) const
-        {
-            return evaluate(x, grad_out, 
-                            std::forward<TimeCostFunc>(time_cost_func), 
-                            VoidWaypointsCost(), 
-                            std::forward<ControlPointCostFunc>(cp_cost_func), 
-                            ws);
-        }
+        const TrajType& getTrajectory() const { return traj_; }
 
-        struct GradientCheckResult {
-            bool valid; double error_norm; double rel_error;
-            Eigen::VectorXd analytical; Eigen::VectorXd numerical;
+        // =========================================================================
+        //  梯度检测工具 (Gradient Checker)
+        // =========================================================================
+        struct GradientCheckResult
+        {
+            bool valid = false;          
+            double error_norm = 0.0;      
+            double rel_error = 0.0;       
+            Eigen::VectorXd analytical;   
+            Eigen::VectorXd numerical;   
+            
             std::string makeReport() const {
                 std::stringstream ss;
-                ss << "Valid: " << (valid ? "YES" : "NO") << " | Norm: " << error_norm << " | RelErr: " << rel_error << "\n";
+                if (valid) 
+                    ss << "Gradient Check PASSED! Norm: " << error_norm << "\n";
+                else
+                    ss << "Gradient Check FAILED! Norm: " << error_norm << "\n";
                 return ss.str();
             }
         };
 
-        template <typename TFunc, typename WFunc, typename CPFunc>
+        /**
+         * @brief NUBS 专用的梯度检查器，对比 evaluate 的解析梯度与中心差分数值梯度
+         * @param x 无约束的待优化参数向量
+         * @param tf 用户的时间代价函数
+         * @param cp_func 用户的控制点动力学代价函数
+         * @param eps 差分步长
+         * @param tol 容差限
+         */
+        template <typename TFunc, typename CPFunc>
         GradientCheckResult checkGradients(const Eigen::VectorXd &x, 
-                                           TFunc &&tf, WFunc &&wf, CPFunc &&cpf,
-                                           double eps = 1e-5, double tol = 1e-4) const
+                                           TFunc &&tf, 
+                                           CPFunc &&cp_func, 
+                                           double eps = 1e-6,
+                                           double tol = 1e-4)
         {
             GradientCheckResult res;
+            
+            // 1. 获取解析梯度 (Analytical Gradient)
             res.analytical.resize(x.size());
+            evaluate(x, res.analytical, tf, cp_func);
+
+            // 2. 利用有限差分获取数值梯度 (Numerical Gradient)
             res.numerical.resize(x.size());
             Eigen::VectorXd dummy_grad(x.size());
-
-            evaluate(x, res.analytical, tf, wf, cpf);
-
             Eigen::VectorXd x_temp = x;
-            for (int i = 0; i < x.size(); ++i) {
-                x_temp(i) = x(i) + eps;
-                double c_p = evaluate(x_temp, dummy_grad, tf, wf, cpf);
+
+            for (int i = 0; i < x.size(); ++i)
+            {
+                double old_val = x_temp(i);
                 
-                x_temp(i) = x(i) - 2 * eps;
-                double c_m = evaluate(x_temp, dummy_grad, tf, wf, cpf);
+                // +eps
+                x_temp(i) = old_val + eps;
+                double c_p = evaluate(x_temp, dummy_grad, tf, cp_func);
                 
-                x_temp(i) = x(i) + eps; 
+                // -eps
+                x_temp(i) = old_val - eps;
+                double c_m = evaluate(x_temp, dummy_grad, tf, cp_func);
+                
+                // 恢复
+                x_temp(i) = old_val;
+
+                // 中心差分计算
                 res.numerical(i) = (c_p - c_m) / (2.0 * eps);
             }
 
+            // 为了不影响后续真实的优化，再次运行 evaluate 恢复环境内部状态
+            evaluate(x, res.analytical, tf, cp_func);
+
+            // 3. 计算误差指标
             Eigen::VectorXd diff = res.analytical - res.numerical;
             res.error_norm = diff.norm();
+
             double grad_norm = res.analytical.norm();
             res.rel_error = (grad_norm > 1e-9) ? (res.error_norm / grad_norm) : res.error_norm;
-            res.valid = (res.error_norm < tol);
+
+            res.valid = (res.rel_error < 1e-5 || res.error_norm < tol);
 
             return res;
         }
     };
 
 } // namespace nubs
-#endif
+
+#endif // NUBS_OPTIMIZER_HPP
