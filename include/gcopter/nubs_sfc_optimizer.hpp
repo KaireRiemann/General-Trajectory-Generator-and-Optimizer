@@ -32,23 +32,24 @@ namespace gcopter
         }
     };
 
-    /**
+   /**
      * @brief 基于控制点的碰撞惩罚以及动力学限幅惩罚代价 
      */
     struct SFCControlPointCost
     {
         double max_v, max_thrust;
-        double weight_p, weight_v, weight_thrust;
+        double weight_v, weight_thrust;
+        double smooth_eps;
         Eigen::Vector3d gravity;
         using PolyhedraH = std::vector<Eigen::MatrixX4d>;
 
         double weight_pos;
-        double smooth_eps;
         const PolyhedraH* hPolys; 
         std::vector<std::vector<int>> cp_to_polys; 
 
         SFCControlPointCost() : gravity(0.0, 0.0, 9.81), hPolys(nullptr), weight_pos(10000.0), smooth_eps(0.1) {}
 
+        // 平滑 L1 惩罚：大数值时呈现线性，防止梯度爆炸
         inline bool smoothedL1(double x, double& pena, double& penaD) const
         {
             if (x <= 0.0) return false;
@@ -72,6 +73,7 @@ namespace gcopter
                         Eigen::MatrixXd &gdA, 
                         Eigen::MatrixXd &gdJ) const
         {
+            // 1. 走廊位置约束惩罚
             if (hPolys != nullptr && !cp_to_polys.empty())
             {
                 for (int i = 0; i < C.rows(); ++i)
@@ -94,7 +96,7 @@ namespace gcopter
                             double pena = 0.0, penaD = 0.0;
                             if (smoothedL1(violaPos, pena, penaD))
                             {
-                                cost += weight_pos * pena;
+                                cost += weight_pos * pena; 
                                 gdC.row(i) += weight_pos * penaD * outerNormal.transpose();
                             }
                         }
@@ -102,30 +104,36 @@ namespace gcopter
                 }
             }
 
-            double max_v_sq = max_v * max_v;
+            // 2. 速度限幅惩罚
             for (int i = 0; i < V.rows(); ++i)
             {
-                double v_sq = V.row(i).squaredNorm();
-                if (v_sq > max_v_sq)
+                double v_norm = V.row(i).norm();
+                if (v_norm > max_v)
                 {
-                    double diff = v_sq - max_v_sq;
-                    double diff_sq = diff * diff;
-                    cost += weight_v * diff_sq * diff; 
-                    gdV.row(i) += (3.0 * weight_v * diff_sq) * 2.0 * V.row(i);
+                    double diff = v_norm - max_v;
+                    double pena = 0.0, penaD = 0.0;
+                    if (smoothedL1(diff, pena, penaD))
+                    {
+                        cost += weight_v * pena; 
+                        gdV.row(i) += weight_v * penaD * (V.row(i) / v_norm);
+                    }
                 }
             }
 
-            double max_t_sq = max_thrust * max_thrust;
+            // 3. 推力限幅惩罚
             for (int i = 0; i < A.rows(); ++i)
             {
                 Eigen::Vector3d thr = A.row(i).transpose() + gravity;
-                double t_sq = thr.squaredNorm();
-                if (t_sq > max_t_sq)
+                double t_norm = thr.norm();
+                if (t_norm > max_thrust)
                 {
-                    double diff = t_sq - max_t_sq;
-                    double diff_sq = diff * diff;
-                    cost += weight_thrust * diff_sq * diff;
-                    gdA.row(i) += (3.0 * weight_thrust * diff_sq) * 2.0 * thr.transpose();
+                    double diff = t_norm - max_thrust;
+                    double pena = 0.0, penaD = 0.0;
+                    if (smoothedL1(diff, pena, penaD))
+                    {
+                        cost += weight_thrust * pena;
+                        gdA.row(i) += weight_thrust * penaD * (thr.transpose() / t_norm);
+                    }
                 }
             }
         }
@@ -175,7 +183,7 @@ namespace gcopter
         Eigen::MatrixXd ref_waypoints_;
 
     private:
-static inline double costDistance(void *ptr,
+        static inline double costDistance(void *ptr,
                                           const Eigen::VectorXd &xi,
                                           Eigen::VectorXd &gradXi)
         {
@@ -435,7 +443,7 @@ static inline double costDistance(void *ptr,
             smoothEps_ = smoothingFactor;
             magnitudeBd_ = magnitudeBounds; // [max_vel, max_thrust, ...]
             penaltyWt_ = penaltyWeights;    // [wt_vel, wt_thrust, ...]
-            allocSpeed_ = magnitudeBd_(0) * 0.8; 
+            allocSpeed_ = magnitudeBd_(0) * 3.0; 
 
     
             getShortestPath(headState_.col(0), tailState_.col(0), vPolytopes_, smoothEps_, shortPath_);
@@ -483,13 +491,29 @@ static inline double costDistance(void *ptr,
                 return false;
             }
 
-            // 5. 配置用户的代价项
             time_cost_.weight = timeWeight;
             
-            cp_cost_.max_v = magnitudeBd_(0);
-            cp_cost_.max_thrust = magnitudeBd_(1);
+            cp_cost_.max_v = magnitudeBd_(0) * 1.2;
+            cp_cost_.max_thrust = magnitudeBd_(1) * 1.2 ;
             cp_cost_.weight_v = penaltyWt_(0);
             cp_cost_.weight_thrust = penaltyWt_(1);
+            cp_cost_.weight_pos = penaltyWt_.size() > 2 ? penaltyWt_(2) : 10000.0; 
+            cp_cost_.smooth_eps = smoothEps_;
+            cp_cost_.hPolys = &hPolytopes_;
+            
+            int p = optimizer_.getTrajectory().getP();
+            int nc = optimizer_.getTrajectory().getCtrlPtNum(pieceN_);
+            std::vector<std::vector<int>> mapping(nc);
+            
+            for (int j = 0; j < nc; ++j) 
+            {
+                int primary_piece = j - p / 2;
+                
+                primary_piece = std::max(0, std::min(pieceN_ - 1, primary_piece));
+                
+                mapping[j].push_back(hPolyIdx_(primary_piece));
+            }
+            cp_cost_.cp_to_polys = mapping;
 
             return true;
         }
@@ -521,8 +545,8 @@ static inline double costDistance(void *ptr,
 
                 // 定义一个虚假的控制点代价 (0 影响)
                 // 注意：在 NUBS 中 gdV, gdA, gdJ 是预先清零后传入的，因此什么都不做就是 0 梯度
-                auto zero_cp = [](const Eigen::MatrixXd &/*V*/, const Eigen::MatrixXd &/*A*/, const Eigen::MatrixXd &/*J*/,
-                                  double &cost, Eigen::MatrixXd &/*gdV*/, Eigen::MatrixXd &/*gdA*/, Eigen::MatrixXd &/*gdJ*/)
+                auto zero_cp = [](const Eigen::MatrixXd &/*C*/,const Eigen::MatrixXd &/*V*/, const Eigen::MatrixXd &/*A*/, const Eigen::MatrixXd &/*J*/,
+                                  double &cost, Eigen::MatrixXd &/*gdC*/, Eigen::MatrixXd &/*gdV*/, Eigen::MatrixXd &/*gdA*/, Eigen::MatrixXd &/*gdJ*/)
                 {
                     cost = 0.0;
                 };

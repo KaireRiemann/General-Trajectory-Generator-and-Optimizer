@@ -205,6 +205,7 @@ namespace nubs
 
             for (int i = 0; i < T.size(); ++i)
             {
+                //double cur_eps = std::min(eps, T(i) * 0.1);
                 Eigen::VectorXd T_p = T, T_m = T;
                 T_p(i) += eps;
                 T_m(i) -= eps;
