@@ -33,24 +33,75 @@ namespace gcopter
     };
 
     /**
-     * @brief 基于控制点的动力学限幅惩罚代价 
+     * @brief 基于控制点的碰撞惩罚以及动力学限幅惩罚代价 
      */
     struct SFCControlPointCost
     {
         double max_v, max_thrust;
-        double weight_v, weight_thrust;
+        double weight_p, weight_v, weight_thrust;
         Eigen::Vector3d gravity;
+        using PolyhedraH = std::vector<Eigen::MatrixX4d>;
 
-        SFCControlPointCost() : gravity(0.0, 0.0, 9.81) {}
+        double weight_pos;
+        double smooth_eps;
+        const PolyhedraH* hPolys; 
+        std::vector<std::vector<int>> cp_to_polys; 
 
-        void operator()(const Eigen::MatrixXd &V, 
+        SFCControlPointCost() : gravity(0.0, 0.0, 9.81), hPolys(nullptr), weight_pos(10000.0), smooth_eps(0.1) {}
+
+        inline bool smoothedL1(double x, double& pena, double& penaD) const
+        {
+            if (x <= 0.0) return false;
+            if (x > smooth_eps) {
+                pena = x - smooth_eps / 2.0;
+                penaD = 1.0;
+            } else {
+                pena = x * x / (2.0 * smooth_eps);
+                penaD = x / smooth_eps;
+            }
+            return true;
+        }
+
+        void operator()(const Eigen::MatrixXd &C,
+                        const Eigen::MatrixXd &V, 
                         const Eigen::MatrixXd &A, 
                         const Eigen::MatrixXd &J,
                         double &cost, 
+                        Eigen::MatrixXd &gdC,
                         Eigen::MatrixXd &gdV, 
                         Eigen::MatrixXd &gdA, 
                         Eigen::MatrixXd &gdJ) const
         {
+            if (hPolys != nullptr && !cp_to_polys.empty())
+            {
+                for (int i = 0; i < C.rows(); ++i)
+                {
+                    if (i >= cp_to_polys.size()) break;
+                    Eigen::Vector3d pos = C.row(i).transpose();
+                    
+                    for (int L : cp_to_polys[i])
+                    {
+                        if (L < 0 || L >= hPolys->size()) continue;
+                        const auto& poly = (*hPolys)[L];
+                        int K = poly.rows();
+                        
+                        for (int k = 0; k < K; ++k)
+                        {
+                            Eigen::Vector3d outerNormal = poly.block<1, 3>(k, 0).transpose();
+                            double d = poly(k, 3);
+                            double violaPos = outerNormal.dot(pos) + d;
+                            
+                            double pena = 0.0, penaD = 0.0;
+                            if (smoothedL1(violaPos, pena, penaD))
+                            {
+                                cost += weight_pos * pena;
+                                gdC.row(i) += weight_pos * penaD * outerNormal.transpose();
+                            }
+                        }
+                    }
+                }
+            }
+
             double max_v_sq = max_v * max_v;
             for (int i = 0; i < V.rows(); ++i)
             {
@@ -77,7 +128,6 @@ namespace gcopter
                     gdA.row(i) += (3.0 * weight_thrust * diff_sq) * 2.0 * thr.transpose();
                 }
             }
-
         }
     };
 
@@ -343,7 +393,7 @@ static inline double costDistance(void *ptr,
                                             Eigen::VectorXd &g)
         {
             auto &obj = *(NUBSSFCOptimizer *)ptr;
-            // 核心调用：将 x 映射、求轨、算物理代价、反传梯度一气呵成
+    
             double cost = obj.optimizer_.evaluate(x, g, obj.time_cost_, obj.cp_cost_);
 
             if (!std::isfinite(cost) || !g.allFinite())
@@ -352,8 +402,6 @@ static inline double costDistance(void *ptr,
                 return 1.0e20;
             }
             
-            // 注意：由于我们在 `NUBSOptimizer::evaluate` 中已经包含了 `addNormPenalty`
-            // 这里就不需要像原版 SplineSFCOptimizer 一样额外调用 obj.applyNormPenalty 了
             return cost;
         }
 
@@ -376,7 +424,8 @@ static inline double costDistance(void *ptr,
 
             // 1. SFC 走廊预处理
             hPolytopes_ = safeCorridor;
-            for (size_t i = 0; i < hPolytopes_.size(); i++) {
+            for (size_t i = 0; i < hPolytopes_.size(); i++)
+            {
                 const Eigen::ArrayXd norms = hPolytopes_[i].leftCols<3>().rowwise().norm();
                 hPolytopes_[i].array().colwise() /= norms;
             }
@@ -386,9 +435,9 @@ static inline double costDistance(void *ptr,
             smoothEps_ = smoothingFactor;
             magnitudeBd_ = magnitudeBounds; // [max_vel, max_thrust, ...]
             penaltyWt_ = penaltyWeights;    // [wt_vel, wt_thrust, ...]
-            allocSpeed_ = magnitudeBd_(0) * 0.8; // 设定一个合理的速度初值分配比例
+            allocSpeed_ = magnitudeBd_(0) * 0.8; 
 
-            // 2. 寻找走廊内平滑最短路径
+    
             getShortestPath(headState_.col(0), tailState_.col(0), vPolytopes_, smoothEps_, shortPath_);
             
             const Eigen::Matrix3Xd deltas = shortPath_.rightCols(polyN_) - shortPath_.leftCols(polyN_);
@@ -396,7 +445,6 @@ static inline double costDistance(void *ptr,
             pieceIdx_.array() += 1;
             pieceN_ = pieceIdx_.sum();
 
-            // 3. 多面体空间映射绑定
             vPolyIdx_.resize(pieceN_ - 1);
             hPolyIdx_.resize(pieceN_);
             for (int i = 0, j = 0, k; i < polyN_; i++) {
