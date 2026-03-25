@@ -4,7 +4,7 @@
 #include <Eigen/Eigen>
 #include <vector>
 
-namespace nubs 
+namespace gcopter 
 {
     inline bool smoothedL1(const double &x, const double &mu, double &f, double &df) {
         if (x < 0.0) {
@@ -23,19 +23,5 @@ namespace nubs
         }
     }
 
-    struct LinearTimeCost 
-    {
-        double weight = 0.0;
-        double operator()(const Eigen::VectorXd &Ts, Eigen::VectorXd &grad) const 
-        {
-            double cost = 0.0;
-            grad.setZero(Ts.size());
-            for (int i = 0; i < Ts.size(); ++i) {
-                cost += weight * Ts(i);
-                grad(i) += weight;
-            }
-            return cost;
-        }
-    };
 }
 #endif

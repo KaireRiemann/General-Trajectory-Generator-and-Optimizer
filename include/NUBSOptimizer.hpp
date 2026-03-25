@@ -98,7 +98,7 @@ namespace nubs
          * @param C              当前轨迹的控制点 (N_c x DIM)
          * @param u              节点向量 (knots)
          * @param p              B样条阶数 (degree)
-         * @param user_cost_func 用户传入的代价评估函数 (负责读 V,A,J 写 cost, gdV, gdA, gdJ)
+         * @param user_cost_func 用户传入的代价评估函数 (负责读 C,V,A,J 写 cost, gdC, gdV, gdA, gdJ)
          * @param gdC            [输出] 链式传导到控制点 C 的梯度
          * @return double        用户评价代价 Cost
          */

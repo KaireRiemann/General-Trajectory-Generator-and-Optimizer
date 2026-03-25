@@ -32,7 +32,7 @@ target_link_libraries(test Eigen3::Eigen  ${OpenCV_LIBS})
 add_executable(test_with_minco src/test_with_minco.cpp)
 target_link_libraries(test_with_minco Eigen3::Eigen  ${OpenCV_LIBS})
 
-add_executable(test_navigation src/test_navigation.cpp)
-target_link_libraries(test_navigation Eigen3::Eigen  ${OpenCV_LIBS})
+add_executable(test_planner src/test_planner.cpp)
+target_link_libraries(test_planner Eigen3::Eigen  ${OpenCV_LIBS})
 
 
